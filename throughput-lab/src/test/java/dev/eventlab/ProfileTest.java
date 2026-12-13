@@ -15,6 +15,7 @@ class ProfileTest {
                 .web(WebApplicationType.NONE)
                 .profiles(profile)
                 .run("--LAB_DB_PASSWORD=unused", "--LAB_INSTANCE=test01",
+                        "--lab.listeners=false",
                         "--spring.main.banner-mode=off", "--spring.kafka.admin.auto-create=false",
                         "--logging.level.root=WARN");
     }
@@ -54,5 +55,7 @@ class ProfileTest {
         assertEquals(group, consumer.get("group.id"));
         assertEquals("read_committed", consumer.get("isolation.level"));
         assertEquals(Boolean.FALSE, consumer.get("enable.auto.commit"));
+        var listener = context.getBean(org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory.class);
+        assertTrue(listener.getContainerProperties().isFixTxOffsets());
     }
 }

@@ -1,0 +1,95 @@
+# Optional controlled execution. Other Compose projects are unaffected.
+x-runtime: &runtime
+  image: ${LAB_RUNTIME_IMAGE:?Build the experiment runtime image}
+  working_dir: /app
+  cpus: 1.5
+  mem_limit: 512m
+  environment: &app-env
+    SERVER_ADDRESS: 0.0.0.0
+    SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/eventlab?reWriteBatchedInserts=true
+    SPRING_DATA_REDIS_HOST: redis
+    SPRING_DATA_REDIS_PORT: 6379
+    LAB_DB_PASSWORD: ${LAB_DB_PASSWORD:?Set LAB_DB_PASSWORD}
+    LOGGING_LEVEL_ROOT: WARN
+    LAB_POLICY: ${LAB_POLICY:-off}
+    LAB_POLL: ${LAB_POLL:-250}
+    LAB_FETCH_MIN: ${LAB_FETCH_MIN:-1}
+    LAB_LINGER_MS: ${LAB_LINGER_MS:-5}
+    LAB_BATCH: ${LAB_BATCH:-32KB}
+    LAB_CONCURRENCY: ${LAB_CONCURRENCY:-3}
+    LAB_HTTP_ENGINE: ${LAB_HTTP_ENGINE:-mvc}
+    LAB_SLOTS: ${LAB_SLOTS:-512}
+    LAB_HTTP_THREADS: ${LAB_HTTP_THREADS:-32}
+    LAB_DB_WRITE: ${LAB_DB_WRITE:-jdbc}
+services:
+  kafka:
+    cpus: 4
+    mem_limit: 1g
+    environment:
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+  postgres:
+    cpus: 2
+    mem_limit: 768m
+  redis:
+    cpus: 0.25
+    mem_limit: 320m
+  api:
+    <<: *runtime
+    cpus: 3
+    mem_limit: 1g
+    environment:
+      <<: *app-env
+      SPRING_PROFILES_ACTIVE: api
+      JAVA_TOOL_OPTIONS: ${LAB_API_JAVA_OPTS:-}
+    command: [java, -Xms128m, -Xmx512m, -XX:+UseG1GC, -XX:ActiveProcessorCount=2, -jar, /app/event-lab.jar]
+    ports: ["127.0.0.1:38080:38080"]
+    depends_on:
+      kafka: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+  prepare:
+    <<: *runtime
+    environment:
+      <<: *app-env
+      SPRING_PROFILES_ACTIVE: prepare
+      LAB_PORT: 38081
+      LAB_INSTANCE: container-prepare
+    command: [java, -Xms128m, -Xmx256m, -XX:+UseG1GC, -XX:ActiveProcessorCount=2, -jar, /app/event-lab.jar]
+    ports: ["127.0.0.1:38081:38081"]
+    depends_on:
+      kafka: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+  sink:
+    <<: *runtime
+    environment:
+      <<: *app-env
+      SPRING_PROFILES_ACTIVE: sink
+      LAB_PORT: 38082
+    command: [java, -Xms128m, -Xmx256m, -XX:+UseG1GC, -XX:ActiveProcessorCount=2, -jar, /app/event-lab.jar]
+    ports: ["127.0.0.1:38082:38082"]
+    depends_on:
+      kafka: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+  driver:
+    image: ${LAB_RUNTIME_IMAGE:?Build the experiment runtime image}
+    working_dir: /app
+    cpus: 4
+    mem_limit: 1g
+    entrypoint: [bash, driver.sh]
+    volumes:
+      - ${LAB_EVIDENCE_DIR:?Set evidence directory}:/evidence
+    environment:
+      LAB_JAR: /app/event-lab.jar
+      LAB_LOCAL_EVIDENCE: 1
+      LAB_HTTP_CLIENT: ${LAB_HTTP_CLIENT:-jdk}
+      LAB_DRIVER_SLOTS: ${LAB_DRIVER_SLOTS:-512}
+      LAB_DB_PASSWORD: ${LAB_DB_PASSWORD:?Set LAB_DB_PASSWORD}
+      LAB_URL: http://api:38080
+      LAB_DB_URL: jdbc:postgresql://postgres:5432/eventlab
+      LAB_KAFKA_SERVERS: kafka:29092
+      LAB_OBSERVATION: ${LAB_OBSERVATION:-process-pending}
+      LAB_OBSERVE_MS: ${LAB_OBSERVE_MS:-50}
+      LAB_WARM_SECONDS: ${LAB_WARM_SECONDS:-5}

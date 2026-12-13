@@ -1,6 +1,19 @@
 server:
   address: 127.0.0.1
   port: ${LAB_PORT:38080}
+  tomcat:
+    connection-timeout: 5s
+    max-swallow-size: 64KB
+    threads:
+      max: ${LAB_HTTP_THREADS:200}
+lab:
+  http-engine: ${LAB_HTTP_ENGINE:mvc}
+  admission-slots: ${LAB_SLOTS:512}
+  policy: ${LAB_POLICY:off}
+  db-write: ${LAB_DB_WRITE:jdbc}
+  fault: ${LAB_FAULT:off}
+  fault-run: ${LAB_FAULT_RUN:}
+  fault-marker: ${LAB_FAULT_MARKER:/private/tmp/event-lab-fault}
 spring:
   application:
     name: event-lab
