@@ -1,0 +1,73 @@
+server:
+  address: 127.0.0.1
+  port: ${LAB_PORT:38080}
+spring:
+  application:
+    name: event-lab
+  datasource:
+    url: jdbc:postgresql://127.0.0.1:35432/eventlab?reWriteBatchedInserts=true
+    username: eventlab
+    password: ${LAB_DB_PASSWORD}
+    hikari:
+      maximum-pool-size: ${LAB_POOL:8}
+      minimum-idle: 1
+      connection-timeout: 1500
+  data:
+    redis:
+      host: 127.0.0.1
+      port: 36379
+      connect-timeout: 500ms
+      timeout: ${LAB_REDIS_TIMEOUT:250ms}
+  kafka:
+    bootstrap-servers: 127.0.0.1:39092
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.ByteArraySerializer
+      acks: all
+      compression-type: ${LAB_CODEC:lz4}
+      batch-size: ${LAB_BATCH:32KB}
+      buffer-memory: 64MB
+      properties:
+        "[enable.idempotence]": true
+        "[max.in.flight.requests.per.connection]": 5
+        "[linger.ms]": ${LAB_LINGER_MS:5}
+        "[max.block.ms]": 1500
+        "[request.timeout.ms]": 5000
+        "[delivery.timeout.ms]": 15000
+    consumer:
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.ByteArrayDeserializer
+      enable-auto-commit: false
+      auto-offset-reset: earliest
+      max-poll-records: ${LAB_POLL:250}
+      properties:
+        "[isolation.level]": read_committed
+        "[fetch.min.bytes]": ${LAB_FETCH_MIN:1}
+        "[fetch.max.wait.ms]": 25
+    listener:
+      type: batch
+      ack-mode: batch
+      concurrency: ${LAB_CONCURRENCY:3}
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
+---
+spring:
+  config:
+    activate:
+      on-profile: prepare
+  kafka:
+    producer:
+      transaction-id-prefix: lab-prepare-${LAB_INSTANCE}-
+    consumer:
+      group-id: lab-prepare-v1
+---
+spring:
+  config:
+    activate:
+      on-profile: sink
+  kafka:
+    consumer:
+      group-id: lab-sink-v1
