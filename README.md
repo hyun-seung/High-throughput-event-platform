@@ -1,4 +1,10 @@
-# 메시징 서비스
+# High-throughput event platform
+
+**[Kafka 성능 실험 시작하기](throughput-lab/README.md)** · [아키텍처](throughput-lab/ARCHITECTURE.md) · [구현 순서와 통과 조건](throughput-lab/NEXT.md)
+
+합성 이벤트로 Kafka 접수부터 PostgreSQL 저장까지의 처리량과 복구 동작을 비교한다. 새 실험은 `throughput-lab/`에서 별도로 실행한다. 아래는 기존 서비스의 실행 안내다.
+
+## 기존 메시징 서비스
 
 고객 메시지를 `/api/v1/messages`로 접수해 통신사 HTTP로 1차 발송하고, 필요한 경우 TCP로 2차 발송하는 Kafka 기반 서비스입니다. 접수에는 Redis TPS·월 Quota 검사, DynamoDB 원본 저장, Kafka 발행을 사용합니다. Kafka 성공 ack 확인 후 `200 OK`를 반환하며 발행 실패·확인 시간 초과에는 `503`을 반환합니다. HTTP 200 뒤 업체 웹훅이 최종 1차 결과이며, 명시적 HTTP 실패와 타임아웃은 Sender가 결과 토픽으로 직접 인계합니다.
 
