@@ -122,3 +122,27 @@ python3 analyze-recordings.py --output measurements/2026-12-14-bottlenecks.csv
 | Redis · 36379 | 256MB, noeviction, 영속화 끔 | LAB_REDIS_TIMEOUT, 캐시 적중률, 명령 수, 메모리와 오류 관찰 |
 
 CPU, 메모리 제한, JVM 옵션, 클라이언트 수, 이벤트 크기, 키 분포, 오류율, 재시작 여부를 각 실행에 기록한다. 로컬에서 부하 생성기와 저장소가 자원을 공유한다는 제약을 결과에 명시한다.
+
+## 무압축 반복과 지연 진단
+
+최신 [3,000 TPS 반복·긴 지연 분석](UNCOMPRESSED-REPRO.md)은 압축 대조와 분리한다. 무압축 선택은 이 합성 본문의 낮은 할당 비용에 근거하며 모든 데이터에서 더 빠르다는 뜻은 아니다. 다음 명령은 독립 실험 디렉터리에서 실행한다.
+
+```bash
+python3 benchmark.py --runtime docker --setting LAB_HTTP_CLIENT=nio --setting LAB_CODEC=none --rates 3000 --warm 30 --seconds 10 --repeat 5
+python3 benchmark.py --runtime docker --diagnostic --setting LAB_HTTP_CLIENT=nio --setting LAB_CODEC=none --rates 3000 --warm 30 --seconds 10 --repeat 3
+```
+
+`--diagnostic`는 별도 프로파일이다. API 메트릭·broker JMX·API/broker JFR·cgroup/VM pressure를 수집하고 결과에 `diagnostic=true`, `baseline_candidate=false`를 기록한다. 이때 TPS는 진단 비용이 포함되어 기준선과 합치지 않는다. JMX는 로컬 루프백 39999에만 게시하고, 실험 broker를 재기동해 활성화한다. 종료 시 전용 API/Prepare/Sink를 멈추고 JFR을 복사한 뒤 전용 broker를 기본 설정으로 복원한다. 다른 Compose 프로젝트와 데이터 볼륨은 조작하지 않는다.
+
+JMX는 고정 숫자 속성만 조회한다. JFR의 초기 환경변수·시스템 속성 이벤트는 비활성화하며 원시 기록은 `.test-results/`에만 보관한다. 콜백 앞 지연은 producer 대기·broker·Sender 스케줄링을 포함하므로 JMX의 집계 최대값을 특정 HTTP 요청의 실행 시간으로 치환하지 않는다. JFR의 단순 park나 socket 대기도 병목이라고 단정하지 않는다.
+
+다음 오프라인 명령은 부하와 동시에 실행하지 않는다. 원시 ID 대신 집계값만 CSV로 내보내며 요청 건수·미발생·각 p99를 원시 전송 목록과 대조한다.
+
+```bash
+python3 analyze-tail.py .test-results/<기준선> .test-results/<진단> .test-results/<대조> --out measurements/<집계>.csv
+java -Xmx128m tools/JfrProbe.java .test-results/<진단>/api.jfr > .test-results/<진단>/api-events.jsonl
+java -Xmx128m tools/JfrProbe.java .test-results/<진단>/broker.jfr > .test-results/<진단>/broker-events.jsonl
+python3 analyze-diagnostics.py .test-results/<진단> --out measurements/<진단집계>.csv
+```
+
+JFR 투영 도구는 스트리밍으로 고정 이벤트의 숫자·스레드·제한된 스택만 읽는다. 대형 전체 JSON 변환은 필요 없다. pressure 집계는 공통 창 안의 첫/마지막 표본 사이를 사용하고 실제 길이를 보존한다. JMX 최대값은 broker 시작 이후의 값이므로 창 이전 값과 함께 남긴다.
