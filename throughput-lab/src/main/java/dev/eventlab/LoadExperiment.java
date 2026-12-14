@@ -82,7 +82,7 @@ public final class LoadExperiment {
         int total = Math.multiplyExact(rate,warm+seconds);
         UUID run = UUID.randomUUID(); UUID[] ids = new UUID[total];
         for (int i=0;i<total;i++) ids[i]=LabDriver.id(i);
-        long[] began = new long[total], ack = new long[total]; int[] statuses = new int[total];
+        long[] began = new long[total], ack = new long[total], producerAck = new long[total]; int[] statuses = new int[total];
         var issued=new BitSet(total);
         var futures = new ArrayList<CompletableFuture<?>>(); int driverSlots = Integer.parseInt(System.getenv().getOrDefault("LAB_DRIVER_SLOTS","512"));
         var slots = new Semaphore(driverSlots);
@@ -93,7 +93,7 @@ public final class LoadExperiment {
         boolean echo = base.endsWith(":38100");
         if (echo && !mode.equals("off")) throw new IllegalArgumentException("Echo has no durable completions");
         Process observer = null; Thread inline = null; var inlineFailure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
-        long cpuStart=0,cpuEnd=0,origin=0,start=0,finish=0; int missedClock=0,missedSlots=0;
+        long cpuStart=0,cpuEnd=0,origin=0,start=0,finish=0,clockUncertainty=0,clockDrift=0; int missedClock=0,missedSlots=0;
         try (var executor=Executors.newFixedThreadPool(8);
              var client=HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).executor(executor).build()) {
             // Initialise producer metadata without charging it to the steady stream.
@@ -129,11 +129,13 @@ public final class LoadExperiment {
                     Thread.sleep(20);
                 }
             }
-            if(clientKind.equals("nio"))raw=new PlainLoadClient(base,driverSlots,(index,status,at)->{statuses[index]=status;ack[index]=at;slots.release();});
-            origin=epoch(); start=System.nanoTime(); finish=start+(long)(warm+seconds)*NS;
+            if(clientKind.equals("nio"))raw=new PlainLoadClient(base,driverSlots,(index,status,at,producerAt)->{statuses[index]=status;ack[index]=at;producerAck[index]=producerAt;slots.release();});
+            long clockBefore=System.nanoTime();origin=epoch();long clockAfter=System.nanoTime();
+            start=clockBefore+(clockAfter-clockBefore)/2;clockUncertainty=(clockAfter-clockBefore)/2;
+            finish=start+(long)(warm+seconds)*NS;
             properties(output.resolve("plan.properties"), props("run",run,"rate",rate,"warm_seconds",warm,"seconds",seconds,
                     "origin_epoch_ns",origin,"measure_start_epoch_ns",origin+warm*NS,"measure_end_epoch_ns",origin+(warm+seconds)*NS,
-                    "journal_version",2,"generator_pid",ProcessHandle.current().pid(),"observer_mode",mode,"observer_poll_ms",poll,"http_client",clientKind,"corpus_size",CORPUS_SIZE));
+                    "measurement_protocol",4,"clock_uncertainty_ns",clockUncertainty,"journal_version",2,"generator_pid",ProcessHandle.current().pid(),"observer_mode",mode,"observer_poll_ms",poll,"http_client",clientKind,"corpus_size",CORPUS_SIZE));
             System.out.println("PLAN " + origin + " " + warm + " " + seconds);System.out.flush();
             long markAt=start,measureAt=start+(long)warm*NS;
             for(int i=0;i<total;i++) {
@@ -150,12 +152,22 @@ public final class LoadExperiment {
                 try {
                     if(raw!=null){raw.send(i,run,ids[i],CORPUS[i%CORPUS_SIZE]);continue;}
                     var future=client.sendAsync(request(base,run,ids[i],CORPUS[i%CORPUS_SIZE]),HttpResponse.BodyHandlers.discarding())
-                            .handle((response,error) -> {statuses[index]=error==null?response.statusCode():0;ack[index]=System.nanoTime();slots.release();return null;});
+                            .handle((response,error) -> {
+                                statuses[index]=error==null?response.statusCode():0;ack[index]=System.nanoTime();
+                                if(error==null) {
+                                    producerAck[index]=response.headers().firstValueAsLong(Admission.ACK_HEADER).orElse(0);
+                                }
+                                slots.release();return null;
+                            });
                     futures.add(future);
                 } catch(RuntimeException e) { statuses[i]=0;ack[i]=System.nanoTime();slots.release(); }
             }
             while(System.nanoTime()<finish){if(raw!=null)raw.pump();LockSupport.parkNanos(Math.min(finish-System.nanoTime(),raw==null?Long.MAX_VALUE:200_000));}
-            cpuEnd=cpu(); progress(output,total-1,issued);
+            cpuEnd=cpu();
+            long endBefore=System.nanoTime(),endEpoch=epoch(),endAfter=System.nanoTime();
+            long predicted=origin+(endBefore+(endAfter-endBefore)/2-start);
+            clockDrift=Math.max(0,Math.abs(endEpoch-predicted)-clockUncertainty-(endAfter-endBefore)/2);
+            progress(output,total-1,issued);
             if(raw!=null){long deadline=System.nanoTime()+45*NS;while(raw.pending>0){raw.pump();if(System.nanoTime()>deadline)throw new AssertionError("HTTP drain timeout");LockSupport.parkNanos(100_000);}}
             else CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).get(45,TimeUnit.SECONDS);
             mark(output.resolve("generation.done"),"done");
@@ -200,31 +212,54 @@ public final class LoadExperiment {
         long warmNs=(long)warm*NS, endNs=(long)(warm+seconds)*NS;
         int accepted=0,errors=0,attempted=0,measureMissed=0,acksWindow=0,completeWindow=0,observedCount=0;
         var httpTimes=new ArrayList<Double>(); var completionTimes=new ArrayList<Double>();
-        long lastObserved=origin+endNs;
+        var toCallback=new ArrayList<Double>();var callbackToHttp=new ArrayList<Double>();
+        int producerWindow=0,knownCallbacks=0,clockOrderingErrors=0;
+        boolean sharedMono=java.util.Set.of("same-vm","same-host").contains(System.getenv().getOrDefault("LAB_CLOCK_DOMAIN","unspecified"));
+        long lastObserved=endNs;
         try(var writer=Files.newBufferedWriter(output.resolve("attempts.csv"))) {
-            writer.write("event_id,index,start_ms,status,ack_ms,committed_observed_ms\n");
+            writer.write("event_id,index,start_ms,status,ack_ms,committed_observed_ms,producer_ack_ms\n");
             for(int i=0;i<total;i++) {
                 if(began[i]==0) {if(i>=rate*warm) measureMissed++;continue;}
                 attempted++;if(statuses[i]==202)accepted++;else errors++;
-                long beganRelative=began[i]-start,ackRelative=ack[i]-start,observedRelative=observed[i]-origin;
+                long beganRelative=began[i]-start,ackRelative=ack[i]-start,observedRelative=observed[i]-(sharedMono?start:origin);
+                long producerRelative=producerAck[i]==0?0:producerAck[i]-start;
+                if(statuses[i]==202&&producerAck[i]>0) {
+                    knownCallbacks++;
+                    if(producerRelative>=warmNs&&producerRelative<endNs)producerWindow++;
+                    if(producerRelative<beganRelative||producerRelative>ackRelative)clockOrderingErrors++;
+                }
                 if(ackRelative>=warmNs&&ackRelative<endNs&&statuses[i]==202) acksWindow++;
-                if(observed[i]!=0) {observedCount++;lastObserved=Math.max(lastObserved,observed[i]);if(observedRelative>=warmNs&&observedRelative<endNs)completeWindow++;}
+                if(observed[i]!=0) {observedCount++;lastObserved=Math.max(lastObserved,observedRelative);if(observedRelative>=warmNs&&observedRelative<endNs)completeWindow++;}
                 if(beganRelative>=warmNs&&beganRelative<endNs) {
                     httpTimes.add((ack[i]-began[i])/1e6);
+                    if(producerAck[i]>0&&statuses[i]==202) {
+                        toCallback.add((producerRelative-beganRelative)/1e6);
+                        callbackToHttp.add((ackRelative-producerRelative)/1e6);
+                    }
                     if(observed[i]!=0)completionTimes.add((observedRelative-beganRelative)/1e6);
                 }
-                writer.write(ids[i]+","+i+","+(beganRelative-warmNs)/1e6+","+statuses[i]+","+(ackRelative-warmNs)/1e6+","+(observed[i]==0?"":(observedRelative-warmNs)/1e6)+"\n");
+                writer.write(ids[i]+","+i+","+(beganRelative-warmNs)/1e6+","+statuses[i]+","+(ackRelative-warmNs)/1e6+","+(observed[i]==0?"":(observedRelative-warmNs)/1e6)+","+(producerAck[i]==0?"":(producerRelative-warmNs)/1e6)+"\n");
                 if(!mode.equals("off")&&statuses[i]==202&&observed[i]==0) throw new AssertionError("ACKed ID not observed");
             }
         }
         var summary=props("run",run,"rate",rate,"seconds",seconds,"warm_seconds",warm,"observer_mode",mode,"observer_poll_ms",poll,"http_client",clientKind,
                 "measurement_epoch_ms",(origin+warmNs)/1_000_000,"attempted",attempted,"accepted",accepted,"errors",errors,
                 "missed_scheduler",missedClock,"missed_inflight",missedSlots,"measurement_missed",measureMissed,
-                "ack_tps",(double)acksWindow/seconds,"unique_completion_tps",mode.equals("off")?"unobserved":(double)completeWindow/seconds,
-                "observed",observedCount,"drain_ms",mode.equals("off")?"unobserved":(lastObserved-origin-endNs)/1e6,
+                "measurement_protocol",4,"ack_tps",(double)acksWindow/seconds,"http_202_tps",(double)acksWindow/seconds,
+                "producer_ack_tps",echo?"unobserved":(double)producerWindow/seconds,
+                "callback_known",knownCallbacks,"callback_coverage",attempted==0?0:(double)knownCallbacks/attempted,
+                "callback_timestamp_scope","server-success-callback-shared-monotonic",
+                "clock_domain",System.getenv().getOrDefault("LAB_CLOCK_DOMAIN","unspecified"),
+                "clock_uncertainty_ms",clockUncertainty/1e6,"clock_drift_bound_ms",clockDrift/1e6,"clock_ordering_errors",clockOrderingErrors,
+                "unique_completion_tps",mode.equals("off")?"unobserved":(double)completeWindow/seconds,
+                "observed",observedCount,"drain_ms",mode.equals("off")?"unobserved":(lastObserved-endNs)/1e6,
                 "driver_slots",driverSlots,"generator_cpu_seconds",(cpuEnd-cpuStart)/1e9,"generator_heap_mib",ManagementFactory.getMemoryMXBean().getHeapMemoryUsage().getUsed()/1048576.0,
                 "result_kind",echo?"http-ceiling":"kafka-postgresql");
         for(double q:new double[]{.5,.95,.99}) {
+            if(!toCallback.isEmpty()) {
+                summary.setProperty("to_producer_callback_p"+(int)(q*100)+"_ms",""+LabDriver.percentile(toCallback,q));
+                summary.setProperty("callback_to_http_202_p"+(int)(q*100)+"_ms",""+LabDriver.percentile(callbackToHttp,q));
+            }
             summary.setProperty("http_p"+(int)(q*100)+"_ms",""+LabDriver.percentile(httpTimes,q));
             if(!mode.equals("off"))summary.setProperty("completion_p"+(int)(q*100)+"_ms",""+LabDriver.percentile(completionTimes,q));
         }
@@ -257,7 +292,8 @@ public final class LoadExperiment {
             try(var ps=db.prepareStatement("SELECT event_id FROM history.completions WHERE run_id=? AND event_id=ANY(?)")) {
                 ps.setObject(1,run);ps.setArray(2,db.createArrayOf("uuid",new UUID[]{LabDriver.id(0)}));ps.executeQuery().close();
             }
-            writer.write("index,observed_epoch_ns\n");writer.flush();
+            boolean sharedMono=java.util.Set.of("same-vm","same-host").contains(System.getenv().getOrDefault("LAB_CLOCK_DOMAIN","unspecified"));
+            writer.write(sharedMono?"index,observed_monotonic_ns\n":"index,observed_epoch_ns\n");writer.flush();
             mark(output.resolve("observer.ready"),""+ProcessHandle.current().pid());
             while(!Files.exists(output.resolve("observer.stop"))) {
                 Path sent=output.resolve("sent.txt");
@@ -273,7 +309,7 @@ public final class LoadExperiment {
                     try(var ps=db.prepareStatement(sql)) {
                         ps.setObject(1,run);if(query.equals("pending"))ps.setArray(2,db.createArrayOf("uuid",keys));
                         try(var rs=ps.executeQuery()) {
-                            long observed=origin+System.nanoTime()-clock;
+                            long now=System.nanoTime();long observed=sharedMono?now:origin+now-clock;
                             while(rs.next()) {
                                 rows++;UUID id=rs.getObject(1,UUID.class);Integer i=index.get(id);
                                 if(i!=null&&!seen.get(i)) {seen.set(i);pending.remove(id);writer.write(i+","+observed+"\n");}

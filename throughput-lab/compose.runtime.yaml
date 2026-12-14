@@ -17,6 +17,7 @@ x-runtime: &runtime
     LAB_FETCH_MIN: ${LAB_FETCH_MIN:-1}
     LAB_LINGER_MS: ${LAB_LINGER_MS:-5}
     LAB_BATCH: ${LAB_BATCH:-32KB}
+    LAB_CODEC: ${LAB_CODEC:-lz4}
     LAB_CONCURRENCY: ${LAB_CONCURRENCY:-3}
     LAB_HTTP_ENGINE: ${LAB_HTTP_ENGINE:-mvc}
     LAB_SLOTS: ${LAB_SLOTS:-512}
@@ -84,6 +85,7 @@ services:
     environment:
       LAB_JAR: /app/event-lab.jar
       LAB_LOCAL_EVIDENCE: 1
+      LAB_CLOCK_DOMAIN: same-vm
       LAB_HTTP_CLIENT: ${LAB_HTTP_CLIENT:-jdk}
       LAB_DRIVER_SLOTS: ${LAB_DRIVER_SLOTS:-512}
       LAB_DB_PASSWORD: ${LAB_DB_PASSWORD:?Set LAB_DB_PASSWORD}

@@ -10,14 +10,14 @@ import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ProfileTest {
-    private ConfigurableApplicationContext start(String profile) {
+    private ConfigurableApplicationContext start(String profile, String... overrides) {
+        var arguments=new java.util.ArrayList<>(java.util.List.of("--LAB_DB_PASSWORD=unused", "--LAB_INSTANCE=test01",
+                "--lab.listeners=false", "--spring.main.banner-mode=off", "--spring.kafka.admin.auto-create=false", "--logging.level.root=WARN"));
+        arguments.addAll(java.util.List.of(overrides));
         return new SpringApplicationBuilder(EventLab.class)
                 .web(WebApplicationType.NONE)
                 .profiles(profile)
-                .run("--LAB_DB_PASSWORD=unused", "--LAB_INSTANCE=test01",
-                        "--lab.listeners=false",
-                        "--spring.main.banner-mode=off", "--spring.kafka.admin.auto-create=false",
-                        "--logging.level.root=WARN");
+                .run(arguments.toArray(String[]::new));
     }
 
     @Test
@@ -47,6 +47,17 @@ class ProfileTest {
         try (var context = start("sink")) {
             verifyConsumer(context, "lab-sink-v1");
             assertFalse(context.getBean(DefaultKafkaProducerFactory.class).transactionCapable());
+        }
+    }
+
+    @Test
+    void exposesEffectiveUncompressedCodecForBothProducers() {
+        for(String role:java.util.List.of("api","prepare")) {
+            try(var context=start(role,"--spring.kafka.producer.compression-type=none")) {
+                assertEquals("none",context.getBean(DefaultKafkaProducerFactory.class).getConfigurationProperties().get("compression.type"));
+                assertEquals(1,context.getBean(io.micrometer.core.instrument.MeterRegistry.class)
+                        .get("lab.producer.codec").tag("codec","none").gauge().value());
+            }
         }
     }
 

@@ -11,6 +11,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+import observation
 os.environ['LAB_EVIDENCE_KIND']='steady'
 import verify as h
 
@@ -55,7 +56,7 @@ def cpu_seconds(value):
 
 
 def monitor(directory,driver,stop):
-    previous={};previous_at=time.monotonic();plan=None;captured=set()
+    previous={};previous_at=time.monotonic()
     with (directory/'host.jsonl').open('w') as out:
         while not stop.is_set():
             now=time.time()
@@ -73,23 +74,6 @@ def monitor(directory,driver,stop):
                 snapshot['other_process_cpu_percent']=sum(max(0,p['cpu']-previous.get(pid,p)['cpu']) for pid,p in processes.items() if pid not in excluded)/elapsed*100
                 snapshot['host_total_rss_kib']=sum(p['rss_kib'] for p in processes.values())
                 previous=processes;previous_at=time.monotonic()
-                if (not plan or 'measure_end_epoch_ns' not in plan) and (directory/'plan.properties').exists():plan=properties(directory/'plan.properties')
-                if not plan and (directory/'driver.log').exists():
-                    for line in (directory/'driver.log').read_text().splitlines():
-                        if line.startswith('PLAN '):
-                            _,origin,warm,seconds=line.split()
-                            plan={'measure_start_epoch_ns':str(int(origin)+int(warm)*10**9),'measure_end_epoch_ns':str(int(origin)+(int(warm)+int(seconds))*10**9)}
-                if plan and 'measure_end_epoch_ns' in plan:
-                    for suffix,key in [('before','measure_start_epoch_ns'),('after','measure_end_epoch_ns')]:
-                        if suffix not in captured and time.time_ns()>=int(plan[key]):
-                            stamps={}
-                            for role,port in [('api',38080),('prepare',38081),('sink',38082)]:
-                                began=time.time_ns()
-                                data=urllib.request.urlopen(f'http://127.0.0.1:{port}/actuator/prometheus',timeout=5).read()
-                                (directory/f'{role}-{suffix}.prom').write_bytes(data)
-                                stamps[role]={'request_epoch_ns':began,'response_epoch_ns':time.time_ns()}
-                            (directory/f'{suffix}-timestamps.json').write_text(json.dumps(stamps))
-                            captured.add(suffix)
             except Exception as error:snapshot['error']=str(error)
             out.write(json.dumps(snapshot)+'\n');out.flush();stop.wait(.5)
 
@@ -107,7 +91,7 @@ def metrics(path):
 def stage(name,rate,seconds,mode='process-pending',poll=50,echo=False,warm=5):
     directory=h.EVIDENCE/name;directory.mkdir()
     env=dict(os.environ,**SETTINGS)
-    env.update(LAB_OBSERVATION=mode,LAB_OBSERVE_MS=str(poll),LAB_WARM_SECONDS=str(warm))
+    env.update(LAB_OBSERVATION=mode,LAB_OBSERVE_MS=str(poll),LAB_WARM_SECONDS=str(warm),LAB_CLOCK_DOMAIN="same-host")
     if echo:env['LAB_URL']='http://127.0.0.1:38100'
     load_name='event-lab-load-'+str(time.time_ns())
     command=['bash','driver.sh','measure',str(rate),str(seconds),str(directory)]
@@ -116,10 +100,12 @@ def stage(name,rate,seconds,mode='process-pending',poll=50,echo=False,warm=5):
         command=compose('run','--rm','--no-deps','--name',load_name,'driver','measure',rate,seconds,'/evidence/'+name)
     with (directory/'driver.log').open('w') as log:
         process=subprocess.Popen(command,cwd=h.ROOT,env=env,stdout=log,stderr=subprocess.STDOUT)
-        stop=threading.Event();sampler=None;docker_sampler=None
+        stop=threading.Event();sampler=None;docker_sampler=None;window_sampler=None;clock_sampler=None
         if not echo:
             sampler=threading.Thread(target=monitor,args=(directory,process,stop));sampler.start()
+            window_sampler=threading.Thread(target=observation.collect,args=(directory,stop));window_sampler.start()
             if RUNTIME=='docker':
+                clock_sampler=threading.Thread(target=observation.clock_namespace,args=(directory,load_name,stop));clock_sampler.start()
                 docker_sampler=threading.Thread(target=docker_resources,args=(directory,load_name,stop));docker_sampler.start()
         try:
             code=process.wait(210)
@@ -128,41 +114,78 @@ def stage(name,rate,seconds,mode='process-pending',poll=50,echo=False,warm=5):
             if process.poll() is None:process.kill();process.wait()
             stop.set()
             if sampler:sampler.join()
+            if window_sampler:window_sampler.join()
+            if clock_sampler:clock_sampler.join()
             if docker_sampler:docker_sampler.join()
     result=properties(directory/'summary.properties');result.update(name=name,runtime=RUNTIME,settings=SETTINGS)
     if (directory/'observer.properties').exists():result['observer']=properties(directory/'observer.properties')
+    clock_file=directory/'clock-namespace.json'
+    result['time_namespace_verified']=(json.loads(clock_file.read_text()).get('verified',False) if clock_file.exists() else RUNTIME=='host')
     if mode!='off':
         rows=list(csv.DictReader((directory/'attempts.csv').open()))
         accepted=[r for r in rows if r['status']=='202']
         # Warm data completing inside the common steady window belongs to its throughput.
-        buckets=[];pending=[]
+        buckets=[];pending=[];producer_pending=[]
         for second in range(seconds+1):
             boundary=second*1000
             ack=sum(float(r['ack_ms'])<boundary for r in accepted)
             completed=sum(bool(r['committed_observed_ms']) and float(r['committed_observed_ms'])<boundary for r in rows)
             pending.append(ack-completed)
+            callbacks=sum(bool(r.get('producer_ack_ms')) and float(r['producer_ack_ms'])<boundary for r in accepted)
+            producer_pending.append(callbacks-completed)
             if second:
                 buckets.append(sum(bool(r['committed_observed_ms']) and (second-1)*1000<=float(r['committed_observed_ms'])<boundary for r in rows))
         result['completion_buckets']=buckets;result['pending_by_second']=pending
+        result['producer_pending_by_second']=producer_pending
         delta=pending[-1]-pending[0]
         result['pending_growth_per_second']=delta/seconds
-        result['stable']=(int(result['measurement_missed'])==0 and int(result['errors'])==0
-                          and float(result['ack_tps'])>=rate*.99 and float(result['unique_completion_tps'])>=rate*.99
-                          and delta<=max(10,rate*.05) and int(result['lag_after_drain'])==0)
+        result['flow_pass']=(int(result['measurement_missed'])==0 and int(result['errors'])==0
+                          and float(result['http_202_tps'])>=rate*.99 and float(result['producer_ack_tps'])>=rate*.99
+                          and float(result['unique_completion_tps'])>=rate*.99
+                          and result['time_namespace_verified'] and float(result['callback_coverage'])==1 and int(result['clock_ordering_errors'])==0
+                          and result['clock_domain'] in ['same-vm','same-host']
+                          and float(result['clock_uncertainty_ms'])<=1 and float(result['clock_drift_bound_ms'])<=5
+                          and delta<=max(10,rate*.05) and producer_pending[-1]-producer_pending[0]<=max(10,rate*.05)
+                          and int(result['lag_after_drain'])==0)
+    if not echo:
+        result['observation_window']=observation.quality(directory,result['measurement_epoch_ms'],seconds)
+    codec=SETTINGS.get('LAB_CODEC',os.environ.get('LAB_CODEC','lz4'))
+    result['codec']=codec;result['codec_verified']=True
     for role in ['api','prepare','sink']:
         before=directory/f'{role}-before.prom';after=directory/f'{role}-after.prom'
         if before.exists() and after.exists():
             if result['run'] in before.read_text()+after.read_text():raise AssertionError('Run ID appeared in metric labels')
             b,a=metrics(before),metrics(after)
-            duration=a['process_uptime_seconds']-b['process_uptime_seconds']
-            row={'window_seconds':duration,'cpu_seconds':(a['process_cpu_time_ns_total']-b['process_cpu_time_ns_total'])/1e9}
+            if role in ['api','prepare']:
+                key='lab_producer_codec{codec="'+codec+'"}'
+                result['codec_verified']=result['codec_verified'] and a.get(key)==1 and b.get(key)==1
+            uptime_duration=a['process_uptime_seconds']-b['process_uptime_seconds']
+            stamps={suffix:json.loads((directory/f'{suffix}-timestamps.json').read_text())[role] for suffix in ['before','after']}
+            midpoints={suffix:(stamp['request_epoch_ns']+stamp['response_epoch_ns'])/2 for suffix,stamp in stamps.items()}
+            duration=(midpoints['after']-midpoints['before'])/1e9
+            row={'window_seconds':duration,'window_time_basis':'scrape_midpoint','uptime_window_seconds':uptime_duration,
+                 'cpu_seconds':(a['process_cpu_time_ns_total']-b['process_cpu_time_ns_total'])/1e9}
             if role!='api':
                 def diff(metric):return a.get(f'{metric}{{stage="{role}"}}',0)-b.get(f'{metric}{{stage="{role}"}}',0)
                 count=diff('lab_batch_records_sum');batches=diff('lab_processing_batch_seconds_count');elapsed=diff('lab_processing_batch_seconds_sum')*1000
                 row.update(records=count,observed_rps=count/duration,batch_ms=elapsed/batches if batches else 0,batch_records=count/batches if batches else 0,record_ms=elapsed/count if count else 0)
+            if role=='api':
+                def total(values,name):return sum(v for k,v in values.items() if k.split('{')[0]==name)
+                for phase in ['body_read','send_call','send_completion','http_lifecycle']:
+                    prefix='lab_admission_'+phase+'_seconds'
+                    count=total(a,prefix+'_count')-total(b,prefix+'_count')
+                    elapsed=total(a,prefix+'_sum')-total(b,prefix+'_sum')
+                    row[phase+'_ms']=1000*elapsed/count if count else None
+                row['gc_pause_seconds']=total(a,'jvm_gc_pause_seconds_sum')-total(b,'jvm_gc_pause_seconds_sum')
+                row['allocated_estimate_mib']=(total(a,'jvm_gc_memory_allocated_bytes_total')-total(b,'jvm_gc_memory_allocated_bytes_total'))/1048576
+                row['compression_ratio_snapshot']=next((v for k,v in a.items() if k.startswith('kafka_producer_compression_rate_avg{')),None)
             result[role]=row
+        elif not echo:
+            result['codec_verified']=False
+    if not echo and mode!='off':
+        result['stable']=result['flow_pass'] and result['observation_window']['valid'] and result['codec_verified']
     (directory/'result.json').write_text(json.dumps(result,indent=2)+'\n')
-    print(json.dumps({k:result.get(k) for k in ['name','ack_tps','unique_completion_tps','measurement_missed','errors','stable','pending_growth_per_second']}),flush=True)
+    print(json.dumps({k:result.get(k) for k in ['name','producer_ack_tps','http_202_tps','unique_completion_tps','measurement_missed','errors','flow_pass','stable','codec_verified']}),flush=True)
     return result
 
 

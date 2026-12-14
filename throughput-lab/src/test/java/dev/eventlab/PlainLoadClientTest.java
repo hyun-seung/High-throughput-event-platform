@@ -13,6 +13,9 @@ class PlainLoadClientTest {
         assertNull(decode("HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n",false));
         assertEquals(202,decode("HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",false).status());
         assertTrue(decode("HTTP/1.1 503 Unavailable\r\nConnection: close\r\n\r\n",true).close());
+        assertEquals(1797183816680323000L,decode("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nX-Lab-Producer-Ack-Mono-Ns: 1797183816680323000\r\n\r\n",false).producerAckNs());
+        assertThrows(IOException.class,()->decode("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nX-Lab-Producer-Ack-Mono-Ns: invalid\r\n\r\n",false));
+        assertThrows(IOException.class,()->decode("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nX-Lab-Producer-Ack-Mono-Ns: 1\r\nX-Lab-Producer-Ack-Mono-Ns: 2\r\n\r\n",false));
         assertThrows(IOException.class,()->decode("HTTP/1.1 202 Accepted\r\nContent-Length: 1\r\n\r\nx",false));
         assertThrows(IOException.class,()->decode("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",false));
     }

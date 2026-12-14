@@ -24,6 +24,7 @@ class ApiTransport {
         private final Admission admission;
         DirectServlet(Admission admission) {this.admission=admission;}
         @Override protected void doPost(HttpServletRequest request,HttpServletResponse response) throws IOException {
+            long started=System.nanoTime();
             // Use a fixed path tag; raw run/event UUIDs must never become metric labels.
             ServerHttpObservationFilter.findObservationContext(request).ifPresent(context -> context.setPathPattern("/runs/{runId}/events/{eventId}"));
             String path=request.getPathInfo();String[] parts=path==null?new String[0]:path.split("/",-1);
@@ -33,20 +34,28 @@ class ApiTransport {
             catch(IllegalArgumentException invalid) {response.setStatus(400);return;}
             var async=request.startAsync(request,response);async.setTimeout(17000);
             var finished=new AtomicBoolean();
+            var callbackAt=new java.util.concurrent.atomic.AtomicLong();
             IntPredicate deliver=status -> {
                 if(!finished.compareAndSet(false,true))return false;
                 try {
                     var target=(HttpServletResponse)async.getResponse();
-                    target.setStatus(status);target.setContentLength(0);async.complete();return true;
+                    target.setStatus(status);target.setContentLength(0);
+                    if(status==202) {
+                        target.setHeader(Admission.ACK_HEADER,Long.toString(callbackAt.get()));
+                    }
+                    async.complete();return true;
                 } catch(IllegalStateException disconnected) {return false;}
             };
             async.addListener(new AsyncListener() {
                 @Override public void onTimeout(AsyncEvent event) {admission.respond(503,deliver);}
                 @Override public void onError(AsyncEvent event) {finished.set(true);}
-                @Override public void onComplete(AsyncEvent event) {finished.set(true);}
+                @Override public void onComplete(AsyncEvent event) {finished.set(true);admission.completed(started,true);}
                 @Override public void onStartAsync(AsyncEvent event) {}
             });
-            admission.publish(run,event,request).whenComplete((status,error) -> admission.respond(error==null?status:503,deliver));
+            admission.publish(run,event,request).whenComplete((outcome,error) -> {
+                if(error==null)callbackAt.set(outcome.callbackNs());
+                admission.respond(error==null?outcome.status():503,deliver);
+            });
         }
     }
 }

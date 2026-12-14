@@ -26,12 +26,12 @@ class ApiTransportTest {
         assertEquals(429,saturated.getStatus());
         var async=(MockAsyncContext)first.getAsyncContext();
         for(var listener:async.getListeners())listener.onTimeout(new AsyncEvent(async,first,response));
-        assertEquals(503,response.getStatus());
+        assertEquals(503,response.getStatus());assertNull(response.getHeader(Admission.ACK_HEADER));
         var stillPending=new MockHttpServletResponse();servlet.service((ServletRequest)request(new byte[]{1}),(ServletResponse)stillPending);
         assertEquals(429,stillPending.getStatus());
         pending.complete(null);assertEquals(503,response.getStatus());
         var next=new MockHttpServletResponse();servlet.service((ServletRequest)request(new byte[]{1}),(ServletResponse)next);
-        assertEquals(202,next.getStatus());
+        assertEquals(202,next.getStatus());assertTrue(Long.parseLong(next.getHeader(Admission.ACK_HEADER))>0);
     }
     @SuppressWarnings("unchecked")
     @Test void servletValidatesIdsAndBoundsKnownAndChunkedBodies() throws Exception {
