@@ -12,15 +12,18 @@ import threading
 import time
 import urllib.request
 import observation
+import diagnostics
 os.environ['LAB_EVIDENCE_KIND']='steady'
 import verify as h
 
 RUNTIME='host'
 RUNTIME_ENV={}
 SETTINGS={}
+DIAGNOSTIC=False
 
 def compose(*args,env=None):
-    return ['docker','compose','-f','compose.yaml','-f','compose.runtime.yaml',*map(str,args)]
+    files=['-f','compose.diagnostics.yaml'] if DIAGNOSTIC else []
+    return ['docker','compose','-f','compose.yaml','-f','compose.runtime.yaml',*files,*map(str,args)]
 
 def docker_resources(directory,load_name,stop):
     names=['event-throughput-lab-'+role+'-1' for role in ['api','prepare','sink','kafka','postgres','redis']]+[load_name]
@@ -100,10 +103,13 @@ def stage(name,rate,seconds,mode='process-pending',poll=50,echo=False,warm=5):
         command=compose('run','--rm','--no-deps','--name',load_name,'driver','measure',rate,seconds,'/evidence/'+name)
     with (directory/'driver.log').open('w') as log:
         process=subprocess.Popen(command,cwd=h.ROOT,env=env,stdout=log,stderr=subprocess.STDOUT)
-        stop=threading.Event();sampler=None;docker_sampler=None;window_sampler=None;clock_sampler=None
+        stop=threading.Event();sampler=None;docker_sampler=None;window_sampler=None;clock_sampler=None;tail_sampler=None;pressure_sampler=None
         if not echo:
             sampler=threading.Thread(target=monitor,args=(directory,process,stop));sampler.start()
             window_sampler=threading.Thread(target=observation.collect,args=(directory,stop));window_sampler.start()
+            if DIAGNOSTIC:
+                tail_sampler=threading.Thread(target=diagnostics.collect,args=(directory,stop));tail_sampler.start()
+                pressure_sampler=threading.Thread(target=diagnostics.resources,args=(directory,load_name,stop));pressure_sampler.start()
             if RUNTIME=='docker':
                 clock_sampler=threading.Thread(target=observation.clock_namespace,args=(directory,load_name,stop));clock_sampler.start()
                 docker_sampler=threading.Thread(target=docker_resources,args=(directory,load_name,stop));docker_sampler.start()
@@ -117,7 +123,9 @@ def stage(name,rate,seconds,mode='process-pending',poll=50,echo=False,warm=5):
             if window_sampler:window_sampler.join()
             if clock_sampler:clock_sampler.join()
             if docker_sampler:docker_sampler.join()
-    result=properties(directory/'summary.properties');result.update(name=name,runtime=RUNTIME,settings=SETTINGS)
+            if tail_sampler:tail_sampler.join()
+            if pressure_sampler:pressure_sampler.join()
+    result=properties(directory/'summary.properties');result.update(name=name,runtime=RUNTIME,settings=SETTINGS,diagnostic=DIAGNOSTIC,baseline_candidate=not DIAGNOSTIC)
     if (directory/'observer.properties').exists():result['observer']=properties(directory/'observer.properties')
     clock_file=directory/'clock-namespace.json'
     result['time_namespace_verified']=(json.loads(clock_file.read_text()).get('verified',False) if clock_file.exists() else RUNTIME=='host')
@@ -190,7 +198,7 @@ def stage(name,rate,seconds,mode='process-pending',poll=50,echo=False,warm=5):
 
 
 def main():
-    global RUNTIME,RUNTIME_ENV,SETTINGS
+    global RUNTIME,RUNTIME_ENV,SETTINGS,DIAGNOSTIC
     parser=argparse.ArgumentParser()
     parser.add_argument('--rates',default='1000')
     parser.add_argument('--modes',default='process-pending')
@@ -201,9 +209,11 @@ def main():
     parser.add_argument('--runtime',choices=['host','docker'],default='host')
     parser.add_argument('--echo',action='store_true')
     parser.add_argument('--setting',action='append',default=[])
+    parser.add_argument('--diagnostic',action='store_true',help='Separate diagnostic profile: numeric JMX, 500ms API scrapes, API/broker JFR')
     args=parser.parse_args();results=[]
     settings=dict(value.split('=',1) for value in args.setting)
-    RUNTIME=args.runtime;SETTINGS=settings
+    RUNTIME=args.runtime;SETTINGS=settings;DIAGNOSTIC=args.diagnostic
+    if DIAGNOSTIC and (RUNTIME!='docker' or args.echo):parser.error('--diagnostic requires Docker without --echo')
     RUNTIME_ENV=dict(os.environ,LAB_RUNTIME_JAR=str(h.JAR),LAB_EVIDENCE_DIR=str(h.EVIDENCE),**settings)
     try:
         if args.echo:
@@ -219,7 +229,8 @@ def main():
             RUNTIME_ENV['LAB_RUNTIME_IMAGE']='event-throughput-lab:'+fingerprint
             with (h.EVIDENCE/'image-build.log').open('w') as log:
                 subprocess.run(['docker','build','-t',RUNTIME_ENV['LAB_RUNTIME_IMAGE'],str(context)],cwd=h.ROOT,stdout=log,stderr=subprocess.STDOUT,check=True,timeout=240)
-            (h.EVIDENCE/'runtime.json').write_text(json.dumps({'image':RUNTIME_ENV['LAB_RUNTIME_IMAGE'],'settings':settings,'jar_sha256':hashlib.sha256(h.JAR.read_bytes()).hexdigest()},indent=2))
+            (h.EVIDENCE/'runtime.json').write_text(json.dumps({'image':RUNTIME_ENV['LAB_RUNTIME_IMAGE'],'settings':settings,
+                'diagnostic':DIAGNOSTIC,'jar_sha256':hashlib.sha256(h.JAR.read_bytes()).hexdigest()},indent=2))
             with (h.EVIDENCE/'startup.log').open('w') as log:
                 subprocess.run(compose('up','-d','api','prepare','sink'),cwd=h.ROOT,env=RUNTIME_ENV,stdout=log,stderr=subprocess.STDOUT,check=True,timeout=240)
             names=['event-throughput-lab-'+role+'-1' for role in ['api','prepare','sink','kafka','postgres','redis']]
@@ -234,6 +245,16 @@ def main():
                     except Exception:
                         if time.monotonic()>deadline:raise AssertionError('Container startup timeout')
                         time.sleep(.2)
+            if DIAGNOSTIC:
+                log=(h.EVIDENCE/'broker-probe.log').open('w')
+                probe=subprocess.Popen([str(Path(os.environ['JAVA_HOME'])/'bin/java'),'-Xmx128m','tools/BrokerProbe.java',
+                    'service:jmx:rmi:///jndi/rmi://127.0.0.1:39999/jmxrmi',str(h.EVIDENCE/'broker-series.jsonl'),'500'],
+                    cwd=h.ROOT,stdout=log,stderr=subprocess.STDOUT)
+                h.PROCESSES['broker_probe']=probe;log.close()
+                deadline=time.monotonic()+30
+                while 'READY' not in (h.EVIDENCE/'broker-probe.log').read_text():
+                    if probe.poll() is not None or time.monotonic()>deadline:raise AssertionError('Broker probe failed; see private evidence')
+                    time.sleep(.1)
         else:
             for role in ['api','prepare','sink']:h.start(role,**settings)
         for rate in map(int,args.rates.split(',')):
@@ -245,7 +266,29 @@ def main():
             if not args.echo and any(not r.get('stable',False) for r in results if int(r['rate'])==rate and r['observer_mode']!='off'):
                 print('Stopped load escalation after incomplete/unstable target',flush=True);break
     finally:
-        if RUNTIME=='docker':subprocess.run(compose('stop','api','prepare','sink'),cwd=h.ROOT,env=RUNTIME_ENV,stdout=subprocess.DEVNULL)
+        if RUNTIME=='docker':
+            subprocess.run(compose('stop','api','prepare','sink'),cwd=h.ROOT,env=RUNTIME_ENV,stdout=subprocess.DEVNULL)
+            if DIAGNOSTIC:
+                probe=h.PROCESSES.get('broker_probe')
+                early_exit=probe.poll() if probe is not None else None
+                h.stop('broker_probe')
+                series=h.EVIDENCE/'broker-series.jsonl'
+                sample_count=sum(1 for line in series.open()) if series.exists() else 0
+                diagnostic_status={'profile':'JMX+API-scrapes+JFR+pressure','interval_ms':500,
+                                   'probe_ready':probe is not None and early_exit is None and sample_count>0,
+                                   'probe_exit_before_cleanup':early_exit,'broker_samples':sample_count,'recordings':{}}
+                subprocess.run(compose('stop','kafka'),cwd=h.ROOT,env=RUNTIME_ENV,stdout=subprocess.DEVNULL)
+                for role in ['api','broker']:
+                    container='kafka' if role=='broker' else role
+                    target=h.EVIDENCE/f'{role}.jfr'
+                    copied=subprocess.run(['docker','cp',f'event-throughput-lab-{container}-1:/tmp/lab-{role}.jfr',str(target)],capture_output=True)
+                    if copied.returncode==0:target.chmod(0o600)
+                    diagnostic_status['recordings'][role]=copied.returncode==0 and target.stat().st_size>0
+                # Remove diagnostic JMX/JFR from our broker; preserve data and all other projects.
+                DIAGNOSTIC=False
+                subprocess.run(compose('up','-d','kafka'),cwd=h.ROOT,env=RUNTIME_ENV,stdout=subprocess.DEVNULL,check=True)
+                diagnostic_status['broker_restored']=True
+                (h.EVIDENCE/'diagnostics.json').write_text(json.dumps(diagnostic_status,indent=2))
         for key in list(h.PROCESSES):h.stop(key)
         (h.EVIDENCE/'results.json').write_text(json.dumps(results,indent=2)+'\n')
         print('Evidence: '+str(h.EVIDENCE),flush=True)

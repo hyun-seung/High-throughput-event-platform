@@ -1,0 +1,20 @@
+# Opt-in diagnostic runs only. JMX is published on loopback; never use this on a remote host.
+services:
+  kafka:
+    ports: ["127.0.0.1:39999:39999"]
+    volumes:
+      - ./diagnostics.jfc:/opt/lab-diagnostics.jfc:ro
+    # Export only for the broker, so health-check CLI JVMs do not claim its JMX port.
+    command:
+      - /bin/bash
+      - -ec
+      - |
+        export JMX_PORT=39999
+        export KAFKA_JMX_OPTS='-Dcom.sun.management.jmxremote -Dcom.sun.management.jmxremote.port=39999 -Dcom.sun.management.jmxremote.rmi.port=39999 -Dcom.sun.management.jmxremote.authenticate=false -Dcom.sun.management.jmxremote.ssl=false -Djava.rmi.server.hostname=127.0.0.1'
+        export KAFKA_OPTS='-XX:StartFlightRecording=filename=/tmp/lab-broker.jfr,settings=/opt/lab-diagnostics.jfc,maxsize=64m,dumponexit=true'
+        exec /etc/kafka/docker/run
+  api:
+    environment:
+      JAVA_TOOL_OPTIONS: -XX:StartFlightRecording=filename=/tmp/lab-api.jfr,settings=/opt/lab-diagnostics.jfc,maxsize=64m,dumponexit=true
+    volumes:
+      - ./diagnostics.jfc:/opt/lab-diagnostics.jfc:ro
