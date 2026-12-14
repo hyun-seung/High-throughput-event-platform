@@ -134,6 +134,8 @@ python3 benchmark.py --runtime docker --diagnostic --setting LAB_HTTP_CLIENT=nio
 
 `--diagnostic`는 별도 프로파일이다. API 메트릭·broker JMX·API/broker JFR·cgroup/VM pressure를 수집하고 결과에 `diagnostic=true`, `baseline_candidate=false`를 기록한다. 이때 TPS는 진단 비용이 포함되어 기준선과 합치지 않는다. JMX는 로컬 루프백 39999에만 게시하고, 실험 broker를 재기동해 활성화한다. 종료 시 전용 API/Prepare/Sink를 멈추고 JFR을 복사한 뒤 전용 broker를 기본 설정으로 복원한다. 다른 Compose 프로젝트와 데이터 볼륨은 조작하지 않는다.
 
+실험을 끝낸 뒤 전용 런타임 AP 컨테이너까지 정리할 때는 이 디렉터리에서 `docker compose -f compose.yaml down --remove-orphans`를 실행한다. 이 실험 프로젝트의 컨테이너·네트워크를 정리하며 데이터 볼륨은 보존한다.
+
 JMX는 고정 숫자 속성만 조회한다. JFR의 초기 환경변수·시스템 속성 이벤트는 비활성화하며 원시 기록은 `.test-results/`에만 보관한다. 콜백 앞 지연은 producer 대기·broker·Sender 스케줄링을 포함하므로 JMX의 집계 최대값을 특정 HTTP 요청의 실행 시간으로 치환하지 않는다. JFR의 단순 park나 socket 대기도 병목이라고 단정하지 않는다.
 
 다음 오프라인 명령은 부하와 동시에 실행하지 않는다. 원시 ID 대신 집계값만 CSV로 내보내며 요청 건수·미발생·각 p99를 원시 전송 목록과 대조한다.
