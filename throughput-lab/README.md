@@ -99,6 +99,14 @@ Docker 실행은 고정 JAR을 별도 로컬 이미지에 넣고 AP·Kafka·DB·
 
 `perf.py`와 `driver.sh load`는 최초 cohort 시험을 재현하는 도구다. 최신 기준선에는 `benchmark.py`와 `driver.sh measure`를 사용한다. `.test-results/`에는 고정 JAR·이미지 해시·구간별 메트릭·발생/관측 CPU·호스트 압력·컨테이너 자원·전송 목록이 남는다. 실행 ID가 메트릭 라벨에 들어가면 검증을 실패시킨다. 공개 점검은 [공개 범위 기록](PUBLICATION.md)을 따른다.
 
+## 기존 기록 분석
+
+[병목 우선순위](BOTTLENECKS.md)는 기존 전송 목록·메트릭을 재계산한 결과다. 로컬 원시 기록이 있으면 다음 명령으로 분석 CSV를 재생성한다. 서비스나 컨테이너를 실행하지 않는다.
+
+```bash
+python3 analyze-recordings.py --output measurements/2026-12-14-bottlenecks.csv
+```
+
 ## 실험 통제값
 
 [Spring 설정](src/main/resources/application.yaml)과 [Compose](compose.yaml)에 반영한 초기 가설이다. 단일 브로커와 복제 수 1은 로컬 측정용이며 브로커 장애 시 내구성을 검증할 수 없다.
